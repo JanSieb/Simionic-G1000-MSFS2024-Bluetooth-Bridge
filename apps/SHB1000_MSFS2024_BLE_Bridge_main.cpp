@@ -49,7 +49,7 @@ using json = nlohmann::json;
 #endif
 
 // Application version
-static const std::string APP_VERSION = "1.08.1";
+static const std::string APP_VERSION = "1.08.2";
 
 // --- ORBIT LOGIC ---
 static std::atomic<bool> g_orbit_active{false};
@@ -178,6 +178,7 @@ struct OrbitData {
     int32_t autopilot_hdg_lock;
     double gps_wp_distance;
     double gps_wp_bearing;
+    double plane_heading_degrees_true;
     int32_t sim_on_ground;
     double flaps_left_percent;
     double radio_altitude;
@@ -189,7 +190,7 @@ struct OrbitData {
 
 // Global storage for the latest fetched orbit data
 static std::mutex g_orbitDataMutex;
-static OrbitData g_latestOrbitData = {0, 0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0};
+static OrbitData g_latestOrbitData = {0, 0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0};
 static std::atomic<bool> g_orbitDataReady{false};
 
 // --- SIM RATE CONTROLLER LOGIC ---
@@ -204,6 +205,8 @@ struct SimRateControlConfig {
     int cooldown_rearm_upshift_ms = 20000;
     int cooldown_evaluation_delay_ms = 3500;
     bool console_telemetry_logging = true;
+    double wp_slowdown_distance_nm = 3.0;
+    double wp_turn_threshold_degrees = 15.0;
 };
 
 class SimRateController {
@@ -228,6 +231,10 @@ private:
     // Latency locks
     bool waiting_for_upshift_ack = false;
     int expected_sim_rate_after_upshift = 1;
+
+    // Waypoint Slowdown Feature
+    bool g_waypoint_slowdown_active = false;
+    double target_bearing_lock = 0.0;
 
     double getPeakAmplitude() const {
         double peak = 0.0;
@@ -330,7 +337,7 @@ public:
     bool isActive() const { return system_active; }
     SimRateControlConfig& getConfig() { return config; }
 
-    void processTelemetry(double v_speed_fps, int sim_rate) {
+    void processTelemetry(double v_speed_fps, int sim_rate, double gps_wp_distance, double gps_wp_bearing, double gps_wp_next_bearing, double plane_heading_degrees_true) {
         current_sim_rate = sim_rate;
         auto now = std::chrono::steady_clock::now();
         
@@ -358,6 +365,44 @@ public:
         State new_state = is_quiet ? STABLE : UNSTABLE;
         current_state = new_state;
 
+        // --- Waypoint Slowdown Logic ---
+        if (config.enabled && !g_waypoint_slowdown_active) {
+            double angle_delta = std::abs(gps_wp_bearing - gps_wp_next_bearing);
+            if (angle_delta > 180) {
+                angle_delta = 360 - angle_delta;
+            }
+            if (angle_delta > config.wp_turn_threshold_degrees && gps_wp_distance < config.wp_slowdown_distance_nm) {
+                if (current_sim_rate > 2) {
+                    g_waypoint_slowdown_active = true;
+                    target_bearing_lock = gps_wp_bearing;
+                    
+                    if (g_hSimConnectNative) {
+                         // Force downshift to 2
+                         for(int i = current_sim_rate; i > 2; i /= 2) {
+                            SimConnect_TransmitClientEvent(g_hSimConnectNative, SIMCONNECT_OBJECT_ID_USER, EVENT_SIM_RATE_DECR, 0, SIMCONNECT_GROUP_PRIORITY_HIGHEST, SIMCONNECT_EVENT_FLAG_GROUPID_IS_PRIORITY);
+                         }
+                    }
+                    if (config.console_telemetry_logging) {
+                        std::lock_guard<std::mutex> lock(g_consoleMutex);
+                        std::cout << "\n[Action: WP SLOWDOWN] Engaged. Target bearing: " << target_bearing_lock << "\n";
+                    }
+                }
+            }
+        } else if (g_waypoint_slowdown_active) {
+            int current_hdg = static_cast<int>(std::round(plane_heading_degrees_true));
+            int target_bearing = static_cast<int>(std::round(target_bearing_lock));
+            
+            if (std::abs(current_hdg - target_bearing) <= 1) {
+                g_waypoint_slowdown_active = false;
+                last_upshift_time = now; // Force standard SETTLING EVAL DELAY
+                if (config.console_telemetry_logging) {
+                    std::lock_guard<std::mutex> lock(g_consoleMutex);
+                    std::cout << "\n[Action: WP SLOWDOWN] Released. Alignment achieved.\n";
+                }
+            }
+        }
+        // -------------------------------
+        
         // CRITICAL: Always keep tracking instability even during bypasses so the 
         // 20-second cooldown timer starts perfectly from the last unquiet moment!
         if (current_state == UNSTABLE) {
@@ -375,6 +420,9 @@ public:
         auto elapsed_since_last_upshift = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_upshift_time).count();
         if (waiting_for_upshift_ack) {
             action = "AWAITING SIM ACK";
+        }
+        else if (g_waypoint_slowdown_active) {
+            action = "WP TURN LOCK";
         }
         else if (elapsed_since_last_upshift < config.cooldown_evaluation_delay_ms) {
             // Suspend telemetry evaluations completely to let physics settle
@@ -875,6 +923,8 @@ void save_master_config() {
     s_json["cooldown_rearm_upshift_ms"] = g_simRateConfig.cooldown_rearm_upshift_ms;
     s_json["cooldown_evaluation_delay_ms"] = g_simRateConfig.cooldown_evaluation_delay_ms;
     s_json["console_telemetry_logging"] = g_simRateConfig.console_telemetry_logging;
+    s_json["wp_slowdown_distance_nm"] = g_simRateConfig.wp_slowdown_distance_nm;
+    s_json["wp_turn_threshold_degrees"] = g_simRateConfig.wp_turn_threshold_degrees;
     g_master_config_json["SimRateControl"] = s_json;
 
     std::ofstream file(CONFIG_FILENAME);
@@ -924,6 +974,8 @@ bool load_master_config(const std::string& filename) {
             g_simRateConfig.cooldown_rearm_upshift_ms = s_json.value("cooldown_rearm_upshift_ms", 20000);
             g_simRateConfig.cooldown_evaluation_delay_ms = s_json.value("cooldown_evaluation_delay_ms", 2000);
             g_simRateConfig.console_telemetry_logging = s_json.value("console_telemetry_logging", true);
+            g_simRateConfig.wp_slowdown_distance_nm = s_json.value("wp_slowdown_distance_nm", 3.0);
+            g_simRateConfig.wp_turn_threshold_degrees = s_json.value("wp_turn_threshold_degrees", 15.0);
         } else {
             // Write defaults to global JSON so it gets persisted next time save_master_config is called
             nlohmann::json s_json;
@@ -937,6 +989,8 @@ bool load_master_config(const std::string& filename) {
             s_json["cooldown_rearm_upshift_ms"] = g_simRateConfig.cooldown_rearm_upshift_ms;
             s_json["cooldown_evaluation_delay_ms"] = g_simRateConfig.cooldown_evaluation_delay_ms;
             s_json["console_telemetry_logging"] = g_simRateConfig.console_telemetry_logging;
+            s_json["wp_slowdown_distance_nm"] = g_simRateConfig.wp_slowdown_distance_nm;
+            s_json["wp_turn_threshold_degrees"] = g_simRateConfig.wp_turn_threshold_degrees;
             
             g_master_config_json["SimRateControl"] = s_json;
             // Optionally force an immediate save here: save_master_config(); 
@@ -2413,6 +2467,7 @@ int main(int argc, char* argv[]) {
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "AUTOPILOT HEADING LOCK", "Bool", SIMCONNECT_DATATYPE_INT32);
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "GPS WP DISTANCE", "Nautical miles", SIMCONNECT_DATATYPE_FLOAT64);
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "GPS WP BEARING", "Degrees", SIMCONNECT_DATATYPE_FLOAT64);
+                    SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "PLANE HEADING DEGREES TRUE", "Degrees", SIMCONNECT_DATATYPE_FLOAT64);
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "SIM ON GROUND", "Bool", SIMCONNECT_DATATYPE_INT32);
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "TRAILING EDGE FLAPS LEFT PERCENT", "Percent", SIMCONNECT_DATATYPE_FLOAT64);
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "PLANE ALT ABOVE GROUND", "Feet", SIMCONNECT_DATATYPE_FLOAT64);
@@ -2463,17 +2518,26 @@ int main(int argc, char* argv[]) {
                 // Safely extract the latest values
                 double v_speed_fpm;
                 int s_rate;
+                double gps_wp_dist;
+                double gps_wp_brg;
+                double gps_wp_next_brg;
+                double plane_hdg_true;
+                
                 {
                     std::lock_guard<std::mutex> lock(g_orbitDataMutex);
                     v_speed_fpm = g_latestOrbitData.vertical_speed;
                     s_rate = g_latestOrbitData.simulation_rate;
+                    gps_wp_dist = g_latestOrbitData.gps_wp_distance;
+                    gps_wp_brg = g_latestOrbitData.gps_wp_bearing;
+                    gps_wp_next_brg = g_latestOrbitData.gps_wp_next_bearing;
+                    plane_hdg_true = g_latestOrbitData.plane_heading_degrees_true;
                 }
                 
                 // Convert Feet Per Minute to Feet Per Second to match array sensitivity expectations
                 double v_speed_fps = v_speed_fpm / 60.0;
                 
                 // Run the rolling array logic (which handles its own deadband & state)
-                g_simRateController->processTelemetry(v_speed_fps, s_rate);
+                g_simRateController->processTelemetry(v_speed_fps, s_rate, gps_wp_dist, gps_wp_brg, gps_wp_next_brg, plane_hdg_true);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(g_simRateConfig.sampling_interval_ms)); // Polling rate
         }
