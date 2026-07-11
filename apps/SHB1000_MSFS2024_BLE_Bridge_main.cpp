@@ -190,7 +190,7 @@ struct OrbitData {
 
 // Global storage for the latest fetched orbit data
 static std::mutex g_orbitDataMutex;
-static OrbitData g_latestOrbitData = {0, 0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0};
+static OrbitData g_latestOrbitData = {0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0};
 static std::atomic<bool> g_orbitDataReady{false};
 
 // --- SIM RATE CONTROLLER LOGIC ---
@@ -337,7 +337,7 @@ public:
     bool isActive() const { return system_active; }
     SimRateControlConfig& getConfig() { return config; }
 
-    void processTelemetry(double v_speed_fps, int sim_rate, double gps_wp_distance, double gps_wp_bearing, double gps_wp_next_bearing, double plane_heading_degrees_true) {
+    void processTelemetry(double v_speed_fps, int sim_rate, double gps_wp_distance, double gps_wp_bearing, double plane_heading_degrees_true) {
         current_sim_rate = sim_rate;
         auto now = std::chrono::steady_clock::now();
         
@@ -367,11 +367,11 @@ public:
 
         // --- Waypoint Slowdown Logic ---
         if (config.enabled && !g_waypoint_slowdown_active) {
-            double angle_delta = std::abs(gps_wp_bearing - gps_wp_next_bearing);
+            double angle_delta = 0.0; /* Disabled dynamically because no next-waypoint bearing simvar */
             if (angle_delta > 180) {
                 angle_delta = 360 - angle_delta;
             }
-            if (angle_delta > config.wp_turn_threshold_degrees && gps_wp_distance < config.wp_slowdown_distance_nm) {
+            if (false /* DISABLED NO SIMVAR */ && angle_delta > config.wp_turn_threshold_degrees && gps_wp_distance < config.wp_slowdown_distance_nm) {
                 if (current_sim_rate > 2) {
                     g_waypoint_slowdown_active = true;
                     target_bearing_lock = gps_wp_bearing;
@@ -2529,7 +2529,7 @@ int main(int argc, char* argv[]) {
                     s_rate = g_latestOrbitData.simulation_rate;
                     gps_wp_dist = g_latestOrbitData.gps_wp_distance;
                     gps_wp_brg = g_latestOrbitData.gps_wp_bearing;
-                    gps_wp_next_brg = g_latestOrbitData.gps_wp_next_bearing;
+                    
                     plane_hdg_true = g_latestOrbitData.plane_heading_degrees_true;
                 }
                 
@@ -2537,7 +2537,7 @@ int main(int argc, char* argv[]) {
                 double v_speed_fps = v_speed_fpm / 60.0;
                 
                 // Run the rolling array logic (which handles its own deadband & state)
-                g_simRateController->processTelemetry(v_speed_fps, s_rate, gps_wp_dist, gps_wp_brg, gps_wp_next_brg, plane_hdg_true);
+                g_simRateController->processTelemetry(v_speed_fps, s_rate, gps_wp_dist, gps_wp_brg, plane_hdg_true);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(g_simRateConfig.sampling_interval_ms)); // Polling rate
         }
