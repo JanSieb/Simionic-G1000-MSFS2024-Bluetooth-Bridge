@@ -62,6 +62,17 @@ static std::atomic<bool> g_air_alarm_triggered{true};
 static std::atomic<bool> g_ground_alarm_triggered{true};
 // ------------------------
 
+// --- DOLPHIN PREVENTION STATE ---
+static std::atomic<bool> g_dolphin_prevention_active{false};
+static std::atomic<bool> g_dolphin_was_active{false};
+static std::string g_dolphin_current_direction = "NONE";
+static double g_dolphin_base_altitude = 0.0;
+static double g_dolphin_target_upper = 0.0;
+static double g_dolphin_target_lower = 0.0;
+static double g_dolphin_vs_rate = 0.0;
+static int32_t g_dolphin_is_ifr = 0;
+// --------------------------------
+
 // Configuration of filenames (default)
 constexpr const char* CONFIG_FILENAME = "SHB1000.config";             // HARD CODE filename for general settings
 std::string KNOWN_DEVICES_FILENAME = "SHB1000_known_devices.config";  // Variable for the configuration of known devices, pre-assigned with DEFAULT
@@ -164,9 +175,9 @@ static void play_gggd_sequence(); // Forward declaration
 // --- NATIVE SIMCONNECT FOR A-VARS ---
 #include <SimConnect.h>
 HANDLE g_hSimConnectNative = NULL;
-enum DATA_DEFINE_ID { DEFINITION_AIRCRAFT_TITLE = 1, DEFINITION_ORBIT_DATA = 2 };
-enum DATA_REQUEST_ID { REQUEST_AIRCRAFT_TITLE = 1, REQUEST_ORBIT_DATA = 2 };
-enum EVENT_ID { EVENT_SIM_RATE_INCR = 1, EVENT_SIM_RATE_DECR = 2 };
+enum DATA_DEFINE_ID { DEFINITION_AIRCRAFT_TITLE = 1, DEFINITION_ORBIT_DATA = 2, DEFINITION_DOLPHIN_DATA = 3 };
+enum DATA_REQUEST_ID { REQUEST_AIRCRAFT_TITLE = 1, REQUEST_ORBIT_DATA = 2, REQUEST_DOLPHIN_DATA = 3 };
+enum EVENT_ID { EVENT_SIM_RATE_INCR = 1, EVENT_SIM_RATE_DECR = 2, EVENT_AP_ALT_VAR_SET_ENGLISH = 3, EVENT_AP_VS_VAR_SET_ENGLISH = 4, EVENT_AP_PANEL_ALTITUDE_HOLD = 5 };
 
 struct AircraftData {
     char title[256];
@@ -185,6 +196,14 @@ struct OrbitData {
     double velocity_body_z;
     double vertical_speed;
     int32_t simulation_rate;
+};
+#pragma pack(pop)
+
+#pragma pack(push, 1)
+struct DolphinData {
+    int32_t atc_ifr_flightplan;
+    int32_t autopilot_altitude_lock;
+    double autopilot_altitude_lock_var;
 };
 #pragma pack(pop)
 
@@ -619,6 +638,78 @@ void CALLBACK MyNativeDispatchProc(SIMCONNECT_RECV* pData, DWORD cbData, void* p
                     }
                     
                     load_command_map(COMMANDS_FILENAME);
+                }
+            } else if (pObjData->dwRequestID == REQUEST_DOLPHIN_DATA) {
+                DolphinData* pDolphinData = (DolphinData*)&pObjData->dwData;
+                
+                g_dolphin_is_ifr = pDolphinData->atc_ifr_flightplan;
+
+                if (g_dolphin_prevention_active) {
+                    if (g_dolphin_current_direction != "NONE") {
+                        if (pDolphinData->autopilot_altitude_lock) {
+                            if (g_dolphin_current_direction == "CLIMBING") {
+                                if (g_hSimConnectNative) {
+                                    SimConnect_TransmitClientEvent(g_hSimConnectNative, SIMCONNECT_OBJECT_ID_USER, EVENT_AP_ALT_VAR_SET_ENGLISH, (DWORD)g_dolphin_target_lower, SIMCONNECT_GROUP_PRIORITY_HIGHEST, SIMCONNECT_EVENT_FLAG_GROUPID_IS_PRIORITY);
+                                    // Make sure we pass the correct value type. VSRate is typically passed in terms of hundreds or exact rate. Cast properly.
+                                    // For a negative rate, typically pass as DWORD but it's signed 32-bit.
+                                    int32_t descent_rate = -static_cast<int32_t>(g_dolphin_vs_rate);
+                                    SimConnect_TransmitClientEvent(g_hSimConnectNative, SIMCONNECT_OBJECT_ID_USER, EVENT_AP_VS_VAR_SET_ENGLISH, (DWORD)descent_rate, SIMCONNECT_GROUP_PRIORITY_HIGHEST, SIMCONNECT_EVENT_FLAG_GROUPID_IS_PRIORITY);
+                                }
+                                g_dolphin_current_direction = "DESCENDING";
+                                {
+                                    std::lock_guard<std::mutex> lock(g_consoleMutex);
+                                    std::cout << "\n[DOLPHIN] Captured Upper Ceiling. Changing direction to DESCENDING (" << -g_dolphin_vs_rate << " FPM)." << std::endl;
+                                }
+                            } else if (g_dolphin_current_direction == "DESCENDING") {
+                                if (g_hSimConnectNative) {
+                                    SimConnect_TransmitClientEvent(g_hSimConnectNative, SIMCONNECT_OBJECT_ID_USER, EVENT_AP_ALT_VAR_SET_ENGLISH, (DWORD)g_dolphin_target_upper, SIMCONNECT_GROUP_PRIORITY_HIGHEST, SIMCONNECT_EVENT_FLAG_GROUPID_IS_PRIORITY);
+                                    int32_t climb_rate = static_cast<int32_t>(g_dolphin_vs_rate);
+                                    SimConnect_TransmitClientEvent(g_hSimConnectNative, SIMCONNECT_OBJECT_ID_USER, EVENT_AP_VS_VAR_SET_ENGLISH, (DWORD)climb_rate, SIMCONNECT_GROUP_PRIORITY_HIGHEST, SIMCONNECT_EVENT_FLAG_GROUPID_IS_PRIORITY);
+                                }
+                                g_dolphin_current_direction = "CLIMBING";
+                                {
+                                    std::lock_guard<std::mutex> lock(g_consoleMutex);
+                                    std::cout << "\n[DOLPHIN] Captured Lower Floor. Changing direction to CLIMBING (" << g_dolphin_vs_rate << " FPM)." << std::endl;
+                                }
+                            }
+                        }
+                    } else if (g_dolphin_was_active == false) {
+                        // Phase 1 Initialization
+                        g_dolphin_was_active = true;
+                        g_dolphin_base_altitude = pDolphinData->autopilot_altitude_lock_var;
+                        
+                        double tolerance = g_dolphin_is_ifr ? 150.0 : 500.0;
+                        g_dolphin_vs_rate = g_dolphin_is_ifr ? 50.0 : 100.0;
+
+                        g_dolphin_target_upper = g_dolphin_base_altitude + tolerance;
+                        g_dolphin_target_lower = g_dolphin_base_altitude - tolerance;
+
+                        if (g_hSimConnectNative) {
+                            SimConnect_TransmitClientEvent(g_hSimConnectNative, SIMCONNECT_OBJECT_ID_USER, EVENT_AP_ALT_VAR_SET_ENGLISH, (DWORD)g_dolphin_target_upper, SIMCONNECT_GROUP_PRIORITY_HIGHEST, SIMCONNECT_EVENT_FLAG_GROUPID_IS_PRIORITY);
+                            int32_t climb_rate = static_cast<int32_t>(g_dolphin_vs_rate);
+                            SimConnect_TransmitClientEvent(g_hSimConnectNative, SIMCONNECT_OBJECT_ID_USER, EVENT_AP_VS_VAR_SET_ENGLISH, (DWORD)climb_rate, SIMCONNECT_GROUP_PRIORITY_HIGHEST, SIMCONNECT_EVENT_FLAG_GROUPID_IS_PRIORITY);
+                        }
+
+                        g_dolphin_current_direction = "CLIMBING";
+                        
+                        {
+                            std::lock_guard<std::mutex> lock(g_consoleMutex);
+                            std::cout << "\n[DOLPHIN] Activated! IFR: " << (g_dolphin_is_ifr ? "True" : "False") << ". Settings limits - Upper: " << g_dolphin_target_upper << " Lower: " << g_dolphin_target_lower << ". Initial climbing at " << g_dolphin_vs_rate << " FPM." << std::endl;
+                        }
+                    }
+                } else if (g_dolphin_was_active) {
+                     // Phase 3 Deactivation
+                     g_dolphin_was_active = false;
+                     g_dolphin_current_direction = "NONE";
+
+                     if (g_hSimConnectNative) {
+                         SimConnect_TransmitClientEvent(g_hSimConnectNative, SIMCONNECT_OBJECT_ID_USER, EVENT_AP_ALT_VAR_SET_ENGLISH, (DWORD)g_dolphin_base_altitude, SIMCONNECT_GROUP_PRIORITY_HIGHEST, SIMCONNECT_EVENT_FLAG_GROUPID_IS_PRIORITY);
+                         SimConnect_TransmitClientEvent(g_hSimConnectNative, SIMCONNECT_OBJECT_ID_USER, EVENT_AP_PANEL_ALTITUDE_HOLD, 0, SIMCONNECT_GROUP_PRIORITY_HIGHEST, SIMCONNECT_EVENT_FLAG_GROUPID_IS_PRIORITY);
+                     }
+                     {
+                         std::lock_guard<std::mutex> lock(g_consoleMutex);
+                         std::cout << "\n[DOLPHIN] Deactivated! Restoring target altitude to " << g_dolphin_base_altitude << " and commanding ALT hold." << std::endl;
+                     }
                 }
             } else if (pObjData->dwRequestID == REQUEST_ORBIT_DATA) {
                 OrbitData* pOrbitData = (OrbitData*)&pObjData->dwData;
@@ -2143,6 +2234,24 @@ int ble_run_session_scan_until_all_addresses(
                 }
             }
 
+            if (ch == 'd' || ch == 'D') {
+                if (g_dolphin_prevention_active) {
+                    g_dolphin_prevention_active = false;
+                    play_toggle_beep(g_dolphin_prevention_active);
+                    std::cout << "\n[SYSTEM] Dolphin Prevention Function is now OFF." << std::endl;
+                    // Trigger one last update to reset variables, the next update parsing the packet will gracefully disable it
+                } else {
+                    if (!g_hSimConnectNative) {
+                        play_toggle_beep(false, 1, true);
+                        std::cout << "\n[SYSTEM] Cannot engage Dolphin Prevention Function: No active SIM connection." << std::endl;
+                    } else {
+                        std::cout << "\n[SYSTEM] Engaging Dolphin Prevention Function..." << std::endl;
+                        g_dolphin_prevention_active = true;
+                        play_toggle_beep(g_dolphin_prevention_active);
+                    }
+                }
+            }
+
             if (ch == 'l' || ch == 'L') {
                 g_interactive_prompt_active = true;
                 std::cout << "\n--- Manual Role Assignment ---\n";
@@ -2188,6 +2297,7 @@ int ble_run_session_scan_until_all_addresses(
                 std::lock_guard<std::mutex> lock(g_consoleMutex);
                 std::cout << "\n--- Console Shortcuts Quick Reference ---\n";
                 std::cout << "  [O]     : Toggle Orbit Function on/off.\n";
+                std::cout << "  [D]     : Toggle Dolphin Prevention on/off.\n";
                 std::cout << "  [H]     : Show this Help menu.\n";
                 std::cout << "  [Y]/[N] : Respond to prompts (e.g. Map Assignment).\n";
                 std::cout << "  [1]-[4] : Adjust Backlight Brightness ([0] for OFF).\n";
@@ -2475,8 +2585,15 @@ int main(int argc, char* argv[]) {
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "VERTICAL SPEED", "Feet per minute", SIMCONNECT_DATATYPE_FLOAT64);
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "SIMULATION RATE", "Number", SIMCONNECT_DATATYPE_INT32);
                     
+                    SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_DOLPHIN_DATA, "ATC IFR FLIGHTPLAN", "Bool", SIMCONNECT_DATATYPE_INT32);
+                    SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_DOLPHIN_DATA, "AUTOPILOT ALTITUDE LOCK", "Bool", SIMCONNECT_DATATYPE_INT32);
+                    SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_DOLPHIN_DATA, "AUTOPILOT ALTITUDE LOCK VAR", "Feet", SIMCONNECT_DATATYPE_FLOAT64);
+                    
                     SimConnect_MapClientEventToSimEvent(g_hSimConnectNative, EVENT_SIM_RATE_INCR, "SIM_RATE_INCR");
                     SimConnect_MapClientEventToSimEvent(g_hSimConnectNative, EVENT_SIM_RATE_DECR, "SIM_RATE_DECR");
+                    SimConnect_MapClientEventToSimEvent(g_hSimConnectNative, EVENT_AP_ALT_VAR_SET_ENGLISH, "AP_ALT_VAR_SET_ENGLISH");
+                    SimConnect_MapClientEventToSimEvent(g_hSimConnectNative, EVENT_AP_VS_VAR_SET_ENGLISH, "AP_VS_VAR_SET_ENGLISH");
+                    SimConnect_MapClientEventToSimEvent(g_hSimConnectNative, EVENT_AP_PANEL_ALTITUDE_HOLD, "AP_PANEL_ALTITUDE_HOLD");
                     
                     std::cout << "[INFO] Native SimConnect connection established for A-Vars and Events." << std::endl;
                     initial_aircraft_check_done = false;
@@ -2492,6 +2609,7 @@ int main(int argc, char* argv[]) {
                 } else {
                     // Periodic refresh of Orbit Data to drive SimRate tracking
                     SimConnect_RequestDataOnSimObject(g_hSimConnectNative, REQUEST_ORBIT_DATA, DEFINITION_ORBIT_DATA, SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD_ONCE);
+                    SimConnect_RequestDataOnSimObject(g_hSimConnectNative, REQUEST_DOLPHIN_DATA, DEFINITION_DOLPHIN_DATA, SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD_ONCE);
                     
                     // Trigger auto load the very first time the plane fully connects
                     if (g_discoveryFinished && !initial_aircraft_check_done) {
