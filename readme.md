@@ -48,7 +48,7 @@ The corresponding external hardware device (like the Simionic SHB1000) powered o
     * **First Time**\
       When you run the app for the first time, it will scan for devices with *"SHB1000"* in their bluetooth device name.\
       If a device gets found, it will prompt you how you would like to connect the device:
-      "**(P)FD, (M)FD, R(A)dio, S(K)IP?**"\
+      "**(P)FD, (M)FD, (R)adio, S(K)IP?**"\
       In case there are several devices within range, you will get prompted for each one, so you can make one your PFD and the second one your MFD.\
       To facilitate identifying the physical device you are prompted for the relevant device will blink its backlight a couple of times.
     * **Next Time**\
@@ -62,6 +62,8 @@ The corresponding external hardware device (like the Simionic SHB1000) powered o
       Should either connection have gone lost in thin air, it automatically tries to reconnect.\
       Usually, you won't even notice the brief disconnect.\
       If you do, howeveer, you can also trigger the reconnect by hitting the **[R]** key on the app console.\
+      Bezels that are still connected keep their connection (only their button subscription is refreshed); only lost bezels are searched for and reconnected.\
+      If a bezel cannot be found, the app tells you which one is missing and keeps looking for it quietly in the background every 5 seconds, so it is picked up as soon as it is back (you can also retry right away with **[R]**).\
       **Note**: This needs to happen on the app console, NOT in the sim cockpit.\
       So you need to e.g. **[Alt]+[Tab]** out of the sim over the the bridg app real quick, hit **[R]** and tab back into the cockpit.
 1. **Garmin Profiles**
@@ -100,6 +102,7 @@ The corresponding external hardware device (like the Simionic SHB1000) powered o
     * By default, the bridge silently passes button inputs from the bezel directly to the simulator.
     * If you want to see which buttons emit which hex-code byte and which MSFS command they map to, you can press **[C]** on the app console. This will toggle command printing on or off.
 1. **Console Shortcuts Quick Reference**
+    * Hotkeys are inactive during device setup and interactive prompts.
     * **[H]**: Show **H**elp menu with this list.
     * **[Y]** / **[N]**: Respond to prompts (e.g. Map Assignment).
     * **[1] - [4]** / **[0]**: Adjust Backlight Brightness.
@@ -115,6 +118,9 @@ The corresponding external hardware device (like the Simionic SHB1000) powered o
     * **[Q]**: **Q**uit the application gracefully.
 
 1. **New Features in Recent Versions**
+    * **Hotkeys and Fast Reconnect Fixes (v1.09.0)**:
+      * Console hotkeys are now inactive during the initial device setup and interactive prompts, so typing an answer (e.g. **[R]** for Radio) no longer triggers a hotkey by accident.
+      * Fast reconnect (**[R]** and automatic) keeps healthy bezel connections instead of dropping them. With two bezels, one of them could previously get lost on reconnect. Missing bezels are now reported and searched for in the background every 5 seconds, even after a role swap while one was disconnected.
     * **Go Get Gas, Dude! (GGGD) Alarm**: A short acoustic reminder pattern chiming when configuring the aircraft for final approach to remind the pilot in a career setting to use keyboard commands to buy virtual fuel before touching down. This feature acts entirely transparently of virtual sim fuel tanks. It is optional and can be switched off in `SHB1000.config` using the `"refuel_reminder"` property inside the `"general"` block.
     * **Long Press Support (introduced in v1.0.5)**: A long press of buttons is now supported. Alternative commands for a long press can be configured in the `.map` files. The hex key for a long press command must be the button code with the suffix `_L` (or `_l`, e.g., `PFD_4A_L = ...`).
     * **Command Maps syntax**: Mapping files use a simple `PREFIX_CODE = "Command"` format, where the prefix determines the active role (e.g. `PFD_C0`, `MFD_C0`). This is a recent architecture overhaul to allow very simple swapping of device roles on the fly!

@@ -29,6 +29,7 @@
 #include <sstream>
 #include <future>
 #include <cmath>
+#include <limits>
 
 #include "simpleble/SimpleBLE.h"
 #include "simpleble/Config.h"
@@ -49,11 +50,14 @@ using json = nlohmann::json;
 #endif
 
 // Application version
-static const std::string APP_VERSION = "1.08.2";
+static const std::string APP_VERSION = "1.09.0";
 
 // --- ORBIT LOGIC ---
 static std::atomic<bool> g_orbit_active{false};
 static std::atomic<bool> g_orbit_evaluation_pending{false};
+static std::atomic<bool> g_orbit_transitioning{false}; // Waiting for GPS OBS ACTIVE to confirm before pursuit starts
+static std::chrono::steady_clock::time_point g_orbit_transition_start;
+static constexpr int ORBIT_OBS_TIMEOUT_MS = 1500; // ~3 ticks at 500ms
 static auto g_last_orbit_time = std::chrono::steady_clock::now();
 // -------------------
 
@@ -102,6 +106,13 @@ static std::unordered_map<std::string, std::vector<std::chrono::steady_clock::ti
 
 // This vector holds the snapshot of the last successful connection
 std::map<std::string, std::string> lastSessionDevices; // Key: Role, Value: MAC
+static std::mutex g_snapshotMutex; // Role swaps (hotkey/bezel threads) and reconnects (main thread) access the snapshot concurrently
+static constexpr int BACKGROUND_RECONNECT_INTERVAL_MS = 5000;
+
+static std::map<std::string, std::string> get_session_snapshot() {
+    std::lock_guard<std::mutex> lk(g_snapshotMutex);
+    return lastSessionDevices;
+}
 
 // New structure for the global hardware settings from [Settings]
 struct AircraftHistoryEntry {
@@ -142,8 +153,19 @@ static std::mutex g_consoleMutex;
 static std::mutex g_pending_aircraft_mutex;
 static std::string g_pending_new_aircraft;
 static std::string g_suggested_map_id;
-static std::atomic<bool> g_interactive_prompt_active{false};
+static std::mutex g_hotkey_mutex;
+static bool g_hotkeys_ready = false;
+static bool g_interactive_prompt_active = false;
+static unsigned long long g_hotkey_pause_generation = 0;
 static std::string g_current_aircraft_title;
+
+static void set_interactive_prompt_active(bool active) {
+    std::lock_guard<std::mutex> lock(g_hotkey_mutex);
+    if (active && !g_interactive_prompt_active) {
+        ++g_hotkey_pause_generation;
+    }
+    g_interactive_prompt_active = active;
+}
 
 // Structure for the commands: Key (e.g. "PFD_C0") -> Command
 using CommandMap = std::unordered_map<std::string, std::string>;
@@ -168,9 +190,18 @@ nlohmann::json g_master_config_json; // Global holder so we can rewrite aircraft
 void save_master_config(); // Forward declaration
 void save_known_devices(); // Forward declaration
 bool load_command_map(const std::string& filename); // Forward declaration
-void update_last_session_snapshot(); // Forward declaration
+void update_last_session_snapshot(bool keep_missing_devices = false); // Forward declaration
 static void play_toggle_beep(bool is_swapped, int count = 1, bool is_long = false); // Forward declaration
 static void play_gggd_sequence(); // Forward declaration
+
+// Sends the GPS_OBS_ON/OFF calculator event so leg sequencing is suspended while orbiting the active waypoint
+static void set_gps_obs_mode(bool enable) {
+    if (wasmPtr && wasmPtr->isRunning()) {
+        char code[32];
+        snprintf(code, sizeof(code), "1 (>K:GPS_OBS_%s)", enable ? "ON" : "OFF");
+        wasmPtr->executeCalclatorCode(code);
+    }
+}
 
 // --- NATIVE SIMCONNECT FOR A-VARS ---
 #include <SimConnect.h>
@@ -196,6 +227,7 @@ struct OrbitData {
     double velocity_body_z;
     double vertical_speed;
     int32_t simulation_rate;
+    int32_t gps_obs_active;
 };
 #pragma pack(pop)
 
@@ -209,7 +241,7 @@ struct DolphinData {
 
 // Global storage for the latest fetched orbit data
 static std::mutex g_orbitDataMutex;
-static OrbitData g_latestOrbitData = {0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0};
+static OrbitData g_latestOrbitData = {0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0, 0};
 static std::atomic<bool> g_orbitDataReady{false};
 
 // --- SIM RATE CONTROLLER LOGIC ---
@@ -771,19 +803,42 @@ void CALLBACK MyNativeDispatchProc(SIMCONNECT_RECV* pData, DWORD cbData, void* p
                             play_toggle_beep(false, 1, true);
                             std::cout << "\n[SYSTEM] Cannot engage Orbit Function: Autopilot HDG mode is disabled." << std::endl;
                         } else {
+                            // Suspend GPS leg sequencing first; pursuit logic only starts once OBS is confirmed active
+                            set_gps_obs_mode(true);
+                            g_orbit_transitioning = true;
+                            g_orbit_transition_start = std::chrono::steady_clock::now();
+                            std::cout << "\n[SYSTEM] Orbit Function: Engaging GPS OBS mode..." << std::endl;
+                        }
+                    } else if (g_orbit_transitioning) {
+                        if (pOrbitData->gps_obs_active != 0) {
+                            g_orbit_transitioning = false;
                             g_orbit_active = true;
                             play_toggle_beep(g_orbit_active);
                             std::cout << "\n[SYSTEM] Orbit Function successfully engaged! (ON)" << std::endl;
+                        } else {
+                            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_orbit_transition_start).count();
+                            if (elapsed_ms >= ORBIT_OBS_TIMEOUT_MS) {
+                                g_orbit_transitioning = false;
+                                play_toggle_beep(false, 1, true);
+                                std::cout << "\n[SYSTEM] Orbit failed to engage: GPS OBS could not be activated." << std::endl;
+                            }
                         }
                     } else if (g_orbit_active) {
                         if (pOrbitData->autopilot_master == 0) {
                             g_orbit_active = false;
+                            set_gps_obs_mode(false);
                             play_toggle_beep(g_orbit_active, 3);
                             std::cout << "\n[SYSTEM] AFK Orbit Function disengaged: Autopilot was turned OFF." << std::endl;
                         } else if (pOrbitData->autopilot_hdg_lock == 0) {
                             g_orbit_active = false;
+                            set_gps_obs_mode(false);
                             play_toggle_beep(g_orbit_active, 3);
                             std::cout << "\n[SYSTEM] AFK Orbit Function disengaged: Autopilot HDG mode was disabled." << std::endl;
+                        } else if (pOrbitData->gps_obs_active == 0) {
+                            // OBS was likely turned off manually in the cockpit; don't fight the G1000, just stop
+                            g_orbit_active = false;
+                            play_toggle_beep(g_orbit_active, 3);
+                            std::cout << "\n[SYSTEM] Orbit Function disengaged: GPS OBS mode was turned off." << std::endl;
                         } else {
                             double correction = dist_above_orbit ? g_settings.orbitHeadingCorrectionFar : g_settings.orbitHeadingCorrectionNear;
                             double target_heading = pOrbitData->gps_wp_bearing + correction;
@@ -939,13 +994,13 @@ static void perform_role_switch(bool play_beep = true) {
             play_toggle_beep(g_role_swapped_state);
         }
         std::cout << "[SYSTEM] Role switch performed.\n" << std::endl;
-        update_last_session_snapshot(); // Synchronize snapshot for reconnect
+        update_last_session_snapshot(true); // Synchronize snapshot for reconnect, keep temporarily missing devices
     }
 }
 
 void on_packet(const SimpleBLE::ByteArray& data, const std::string& address);
 // for the fast reconnect function
-void trigger_fast_reconnect();
+void trigger_fast_reconnect(bool background = false);
 // for brightness control
 static void send_brightness_to_all(uint8_t level);
 
@@ -1278,19 +1333,35 @@ void save_known_devices() {
 }
 
 // Function for a snapshot of the connected devices at the end of the discovery phase
-void update_last_session_snapshot() {
-    lastSessionDevices.clear();
+void update_last_session_snapshot(bool keep_missing_devices) {
+    std::vector<std::string> macs;
+    std::unordered_set<std::string> connectedMacs;
+    {
+        std::lock_guard<std::mutex> lk(g_ble.m);
+        for (auto const& [key, peripheral] : g_activePeripherals) {
+            auto& p = const_cast<SimpleBLE::Peripheral&>(peripheral); 
+            std::string cleanMac;
+            canonicalize_mac(p.address(), cleanMac);
+            macs.push_back(cleanMac);
+            connectedMacs.insert(cleanMac);
+        }
+    }
+
+    // Devices that are temporarily disconnected must stay in the reconnect set (e.g. role swap after a partial reconnect)
+    if (keep_missing_devices) {
+        for (auto const& [role, mac] : get_session_snapshot()) {
+            if (std::find(macs.begin(), macs.end(), mac) == macs.end()) {
+                macs.push_back(mac);
+            }
+        }
+    }
+
+    std::map<std::string, std::string> snapshot;
     std::cout << "[INFO] Creating a snapshot for fast reconnect:" << std::endl;
 
-    for (auto const& [key, peripheral] : g_activePeripherals) {
-        auto& p = const_cast<SimpleBLE::Peripheral&>(peripheral); 
-        std::string currentMac = p.address();
-        
+    for (const auto& cleanMac : macs) {
         // We search for the actual role in the g_knownDevices list,
         std::string realRole = "Unknown";
-        std::string cleanMac;
-        canonicalize_mac(currentMac, cleanMac);
-
         for (const auto& dev : g_knownDevices) {
             if (dev.address == cleanMac) {
                 realRole = dev.instrument; // Here we get "PFD", "MFD" etc.
@@ -1298,10 +1369,13 @@ void update_last_session_snapshot() {
             }
         }
 
-        lastSessionDevices[realRole] = cleanMac;
-        std::cout << "  -> Role: " << realRole << " | MAC: " << cleanMac << std::endl;
+        snapshot[realRole] = cleanMac;
+        std::cout << "  -> Role: " << realRole << " | MAC: " << cleanMac
+                  << (connectedMacs.count(cleanMac) ? "" : " (currently not connected)") << std::endl;
     }
 
+    std::lock_guard<std::mutex> lk(g_snapshotMutex);
+    lastSessionDevices = std::move(snapshot);
 }
 
 // Helper function: Sends commands to the Sim safely with a mutex lock
@@ -1651,7 +1725,8 @@ int ble_run_session_scan_until_all_addresses(
     const std::unordered_set<std::string>& target_macs,
     const std::string& desired_char_lower,
     std::function<void(const SimpleBLE::ByteArray&, const std::string&)> on_packet,
-    bool is_reconnect = false) {
+    bool is_reconnect = false,
+    bool background_retry = false) {
     
     auto adapters = SimpleBLE::Adapter::get_adapters();
     if (adapters.empty()) {
@@ -1691,8 +1766,8 @@ int ble_run_session_scan_until_all_addresses(
         std::string clean_addr;
         canonicalize_mac(raw_addr, clean_addr); // Compress MAC to "aabbccddeeff" for matching
 
-        // Debug: Show EVERYTHING Windows finds
-        {
+        // Debug: Show EVERYTHING Windows finds (not during silent background retries)
+        if (!background_retry) {
             std::lock_guard<std::mutex> lock(g_consoleMutex);
             std::cout << "[INFO] Found: " << (p.identifier().empty() ? "BLE Device" : p.identifier()) 
                       << " | MAC: " << raw_addr << std::endl;
@@ -1709,11 +1784,11 @@ int ble_run_session_scan_until_all_addresses(
 
             if (it == found_candidates.end()) {
                 found_candidates.push_back(p);
-                std::cout << "  >>> MATCH! Device found in list and added." << std::endl;
+                std::cout << "  >>> MATCH! " << (p.identifier().empty() ? clean_addr : p.identifier()) << " found and added." << std::endl;
             }
         } 
         // Always admit devices showing matching identifiers, even if unknown to config yet
-        else {
+        else if (!is_reconnect) {
             bool matched_type = false;
             for (const auto& vt : valid_types) {
                 if (p.identifier().find(vt) == 0) {
@@ -1741,7 +1816,7 @@ int ble_run_session_scan_until_all_addresses(
     // Default 10 seconds, in reconnect only 1 second
     int scan_duration_ms = is_reconnect ? 1000 : 10000;
     int attempts = 0;
-    int max_attempts = is_reconnect ? 10 : 2; // 10 attempts on reconnect, 2 on startup
+    int max_attempts = background_retry ? 1 : (is_reconnect ? 10 : 2); // 10 attempts on reconnect, 2 on startup, 1 per background retry
 
     // If we have no known devices, we want to force scanning to find unseen/new devices
     size_t required_targets = target_macs.size();
@@ -1749,8 +1824,10 @@ int ble_run_session_scan_until_all_addresses(
         required_targets = 1; // Force at least one scan iteration to find any new device
     }
 
-    std::cout << "\n[INFO] Start scan for " << target_macs.size() << " known devices..." << std::endl;
-    std::cout << "----------------------------------------------------" << std::endl;
+    if (!background_retry) {
+        std::cout << "\n[INFO] Start scan for " << target_macs.size() << " known devices..." << std::endl;
+        std::cout << "----------------------------------------------------" << std::endl;
+    }
 
     while (found_candidates.size() < required_targets && attempts < max_attempts) {
         attempts++;
@@ -1766,16 +1843,20 @@ int ble_run_session_scan_until_all_addresses(
 
     // If there are still no candidates, back out completely and repeat with the long scan
     if (found_candidates.empty()) {
-        std::cout << "[WARNING] Nothing found even after " << attempts << " attempts." << std::endl;
+        if (!background_retry) {
+            std::cout << "[WARNING] Nothing found even after " << attempts << " attempts." << std::endl;
+        }
         return 42; 
     }
 
     int connectedCount = 0;
     std::string mac;
+    char suppressed_prompt_key = 0;
     SimpleBLE::BluetoothUUID service_uuid, char_uuid;
 
 
     if (is_reconnect) {     // In case of a fast reconnect
+        const auto snapshot = get_session_snapshot();
         for (auto& p : found_candidates) {
             std::string clean_addr;
             canonicalize_mac(p.address(), clean_addr);
@@ -1783,7 +1864,7 @@ int ble_run_session_scan_until_all_addresses(
             // --- THE SHORTCUT (FAST-LANE) ---
             // 1. Get role from the snapshot (lastSessionDevices)
             std::string role = "";
-            for (auto const& [r, m] : lastSessionDevices) {
+            for (auto const& [r, m] : snapshot) {
                 if (m == clean_addr) { role = r; break; }
             }
 
@@ -1793,9 +1874,6 @@ int ble_run_session_scan_until_all_addresses(
                 // 2. Direct setup (Connect + Callbacks + Map-entry)
                 // Here we use the code that normally only comes after 'cin'
                 try {
-                    if (p.is_connected()) 
-                    {std::cout << " [OK] " << p.identifier() << " [" << clean_addr << "] IS already connected as " << role << "!" << std::endl;}
-                    else {std::cout << " [NO] P was not yet connected." << std::endl;};
                     if (!p.is_connected()) p.connect();
 
                     std::cout << " [OK] " << p.identifier() << " [" << clean_addr << "] should be connected as " << role << " again." << std::endl;
@@ -1846,8 +1924,21 @@ int ble_run_session_scan_until_all_addresses(
 
             }
         }
-    if (!connectedCount == 0) {
-        std::cout << "[SYSTEM] Reconnect finished." << std::endl;
+    if (connectedCount != 0) {
+        std::vector<std::string> missing;
+        {
+            std::lock_guard<std::mutex> lk(g_ble.m);
+            for (auto const& [r, m] : get_session_snapshot()) {
+                if (!g_ble.connected.count(m)) missing.push_back(r + " (" + m + ")");
+            }
+        }
+        if (missing.empty()) {
+            std::cout << "[SYSTEM] Reconnect finished." << std::endl;
+        } else {
+            std::cout << "[WARNING] Reconnect only partially successful. Missing:";
+            for (const auto& m : missing) std::cout << " " << m;
+            std::cout << "\n          Retrying in the background (or press 'R')." << std::endl;
+        }
         
         // After a reconnect, reset the brightness of the backlighting.
         // Give a short pause so that the callbacks and internal BLE states are finished.
@@ -1855,9 +1946,11 @@ int ble_run_session_scan_until_all_addresses(
         initialBrightnessSet = true;
         send_brightness_to_all(g_settings.defaultBrightness);
     }
-    else {
+    else if (!background_retry) {
         std::cout << "[SYSTEM] Reconnect attempt was unfortunately unsuccessful."<< std::endl;
     }
+    // Return to the caller's main loop instead of entering a nested one below
+    return connectedCount;
     } 
     else {   // --- THE NORMAL WAY (Program start) ---
         // 4. AFTER the scan: User verification (in the main thread!)
@@ -1874,6 +1967,7 @@ int ble_run_session_scan_until_all_addresses(
                 
                 char choice;
                 std::cin >> choice;
+                std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
                 
                 if (choice == 'y' || choice == 'Y' || choice == 'j' || choice == 'J') {
                     std::cout << "[INFO] Connecting to " << it->instrument << "..." << std::endl;
@@ -1918,7 +2012,7 @@ int ble_run_session_scan_until_all_addresses(
                     if (cleanDevAddr == mac) { // 'mac' is the already cleaned MAC of the current device
                         if (dev.instrument == "PFD") { defChar = 'P'; defLabel = "P"; }
                         else if (dev.instrument == "MFD") { defChar = 'M'; defLabel = "M"; }
-                        else if (dev.instrument == "RADIO") { defChar = 'A'; defLabel = "A"; }
+                        else if (dev.instrument == "RADIO") { defChar = 'R'; defLabel = "R"; }
                         foundInConfig = true;
                         break;
                     }
@@ -1927,7 +2021,7 @@ int ble_run_session_scan_until_all_addresses(
                 // 2. Display prompt
                 // (without the value at the end - that comes in a moment)
                 std::cout << "\n>>> Choose role for " << p.identifier() << " [" << mac << "]:" << std::endl;
-                std::cout << "(P)FD, (M)FD, R(A)dio, S(K)IP? : ";
+                std::cout << "(P)FD, (M)FD, (R)adio, S(K)IP? : ";
 
                 // 2. "Inject" the proposal into the buffer
                 if (foundInConfig) {
@@ -1946,7 +2040,8 @@ int ble_run_session_scan_until_all_addresses(
                 }
 
 
-                if (choice == 'P' || choice == 'M' || choice == 'A') {
+                if (choice == 'P' || choice == 'M' || choice == 'R') {
+                    suppressed_prompt_key = choice;
                     std::string role = (choice == 'P') ? "PFD" : (choice == 'M') ? "MFD" : "RADIO";
                     
                     // Look for existing device in g_knownDevices or add as new
@@ -2082,6 +2177,12 @@ int ble_run_session_scan_until_all_addresses(
     // --- PHASE 3: WAIT LOOP FOR RECONNECT OR QUIT ---
     std::cout << "PRESS 'H' FOR HELP | 'M' TO RELOAD MAP | 'A' TO ASSIGN MAP | 'R' TO RECONNECT | 'S' TO SWAP ROLES | 'L' TO ASSIGN ROLES | 'C' TO TOGGLE CMD PRINT | '?' FOR AIRCRAFT | 'Q' TO QUIT\n" << std::endl;
 
+    {
+        std::lock_guard<std::mutex> lock(g_hotkey_mutex);
+        g_hotkeys_ready = true;
+    }
+
+    auto last_background_reconnect = std::chrono::steady_clock::now();
     while (!g_ble.shuttingDown) {
         // Check for pending aircraft to prompt
         std::string current_pending_aircraft;
@@ -2102,7 +2203,7 @@ int ble_run_session_scan_until_all_addresses(
             }
             
             bool valid_input = false;
-            g_interactive_prompt_active = true;
+            set_interactive_prompt_active(true);
             while (!valid_input && !g_ble.shuttingDown) {
                 {
                     std::lock_guard<std::mutex> cout_lock(g_consoleMutex);
@@ -2149,7 +2250,7 @@ int ble_run_session_scan_until_all_addresses(
                     std::cout << "[ERROR] Invalid input. Please enter 'Y' or 'N'.\n";
                 }
             }
-            g_interactive_prompt_active = false;
+            set_interactive_prompt_active(false);
 
             // Clear prompt state
             {
@@ -2163,6 +2264,11 @@ int ble_run_session_scan_until_all_addresses(
 
         if (_kbhit()) {
             char ch = _getch();
+
+            if (suppressed_prompt_key &&
+                std::toupper(static_cast<unsigned char>(ch)) == suppressed_prompt_key) {
+                continue;
+            }
 
             if (std::tolower(ch) == g_simRateConfig.activation_hotkey) {
                 if (g_simRateController) {
@@ -2187,7 +2293,7 @@ int ble_run_session_scan_until_all_addresses(
                     continue;
                 }
                 
-                g_interactive_prompt_active = true;
+                set_interactive_prompt_active(true);
                 std::cout << "\n[SYSTEM] Re-assign command map for '" << g_current_aircraft_title << "'? [Y/N] (timeouts in 5s)...";
                 
                 int wait_ms = 5000;
@@ -2213,14 +2319,16 @@ int ble_run_session_scan_until_all_addresses(
                     interactive_map_selection(g_current_aircraft_title);
                 }
                 
-                g_interactive_prompt_active = false;
+                set_interactive_prompt_active(false);
                 continue;
             }
 
             if (ch == 'o' || ch == 'O') {
-                if (g_orbit_active) {
+                if (g_orbit_active || g_orbit_transitioning) {
                     g_orbit_active = false;
-                    play_toggle_beep(g_orbit_active);
+                    g_orbit_transitioning = false;
+                    set_gps_obs_mode(false);
+                    play_toggle_beep(false);
                     std::cout << "\n[SYSTEM] Orbit Function is now OFF." << std::endl;
                 } else {
                     if (!g_hSimConnectNative) {
@@ -2253,7 +2361,7 @@ int ble_run_session_scan_until_all_addresses(
             }
 
             if (ch == 'l' || ch == 'L') {
-                g_interactive_prompt_active = true;
+                set_interactive_prompt_active(true);
                 std::cout << "\n--- Manual Role Assignment ---\n";
                 bool changed = false;
                 for (auto& dev : g_knownDevices) {
@@ -2279,18 +2387,19 @@ int ble_run_session_scan_until_all_addresses(
                          if (choice == 'P') dev.instrument = "PFD";
                          else if (choice == 'M') dev.instrument = "MFD";
                          else if (choice == 'R') dev.instrument = "RADIO";
+                         suppressed_prompt_key = choice;
                          changed = true;
                     }
                     std::cout << " -> Final role: " << dev.instrument << "\n\n";
                 }
                 if (changed) {
                     save_known_devices();
-                    update_last_session_snapshot();
+                    update_last_session_snapshot(true);
                     std::cout << "[OK] Roles updated and saved.\n";
                 } else {
                     std::cout << "[OK] No changes made.\n";
                 }
-                g_interactive_prompt_active = false;
+                set_interactive_prompt_active(false);
             }
 
             if (ch == 'h' || ch == 'H') {
@@ -2325,6 +2434,7 @@ int ble_run_session_scan_until_all_addresses(
                 std::cout << "\n[RECONNECT] Starting fast reconnect attempt..." << std::endl;
                 // We stay in the main loop and only call the fast logic
                 trigger_fast_reconnect(); 
+                last_background_reconnect = std::chrono::steady_clock::now();
             }
 
             if (ch == '?') {
@@ -2341,6 +2451,9 @@ int ble_run_session_scan_until_all_addresses(
                 graceful_shutdown();
                 break;
             }
+        } else if (suppressed_prompt_key &&
+                   !(GetAsyncKeyState(suppressed_prompt_key) & 0x8000)) {
+            suppressed_prompt_key = 0;
         }
         
         if (g_hSimConnectNative) {
@@ -2356,6 +2469,26 @@ int ble_run_session_scan_until_all_addresses(
             g_trigger_auto_reconnect = false;
             std::cout << "\n[AUTO-RECONNECT] Initiating fast reconnect after connection loss..." << std::endl;
             trigger_fast_reconnect();
+            last_background_reconnect = std::chrono::steady_clock::now();
+        }
+
+        // Keep looking for snapshot devices that are still missing (e.g. after the auto-reconnect gave up)
+        {
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_background_reconnect).count() >= BACKGROUND_RECONNECT_INTERVAL_MS) {
+                last_background_reconnect = now;
+                bool anyMissing = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_ble.m);
+                    for (auto const& [role, mac] : get_session_snapshot()) {
+                        if (!g_ble.connected.count(mac)) { anyMissing = true; break; }
+                    }
+                }
+                if (anyMissing) {
+                    trigger_fast_reconnect(true);
+                    last_background_reconnect = std::chrono::steady_clock::now();
+                }
+            }
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -2365,43 +2498,90 @@ int ble_run_session_scan_until_all_addresses(
 }
 
 // Function to trigger a fast reconnect to lost Bluetooth devices based on the session snapshot
-void trigger_fast_reconnect() {
-    if (lastSessionDevices.empty()) return;
-    std::cout << "[RECONNECT] Disconnecting old devices asynchronously" << std::endl;
+void trigger_fast_reconnect(bool background) {
+    const auto snapshot = get_session_snapshot();
+    if (snapshot.empty()) return;
 
-    for (auto& [role, peripheral] : g_activePeripherals) {
-        std::thread([p = peripheral]() mutable {
-                try {
-                    if (p.is_connected()) {
-                        p.disconnect();
-                    }
-                } catch (...) {}
-            }).detach(); // Run in the background
+    // 1. Keep links that are still healthy (only refresh their subscription) - this is instant.
+    //    Actively disconnecting healthy links is slow and Windows may keep holding them,
+    //    which prevents the device from advertising and therefore from being found again.
+    //    Background retries leave healthy links alone; the health check watches them.
+    std::vector<std::pair<std::string, ConnectedDevice>> oldDevices;
+    if (!background) {
+        std::lock_guard<std::mutex> lk(g_ble.m);
+        for (auto& [mac, device] : g_ble.connected) {
+            oldDevices.push_back({mac, device});
+        }
     }
 
-    // 2. IMPORTANT: Clear maps immediately so we have room for the new objects
-    g_activePeripherals.clear(); 
+    for (auto& [mac, device] : oldDevices) {
+        bool alive = false;
+        try {
+            if (device.p.is_connected()) {
+                device.p.read("00001800-0000-1000-8000-00805f9b34fb", "00002a00-0000-1000-8000-00805f9b34fb");
+                try { device.p.unsubscribe(device.service_uuid, device.char_uuid); } catch (...) {}
+                auto devTag = device.p.address();
+                if (device.used_indicate) {
+                    device.p.indicate(device.service_uuid, device.char_uuid, [devTag](SimpleBLE::ByteArray b) { on_packet(b, devTag); });
+                } else {
+                    device.p.notify(device.service_uuid, device.char_uuid, [devTag](SimpleBLE::ByteArray b) { on_packet(b, devTag); });
+                }
+                alive = true;
+            }
+        } catch (...) {}
+
+        if (alive) {
+            std::cout << "[RECONNECT] " << device.p.identifier() << " [" << mac << "] is still connected. Subscription refreshed." << std::endl;
+            continue;
+        }
+
+        std::cout << "[RECONNECT] " << mac << " is lost. Dropping old connection." << std::endl;
+        {
+            std::lock_guard<std::mutex> lk(g_ble.m);
+            g_ble.connected.erase(mac);
+            g_activePeripherals.erase(mac);
+        }
+        std::thread([p = device.p]() mutable {
+            try { if (p.is_connected()) p.disconnect(); } catch (...) {}
+        }).detach(); // Must not delay the reconnect
+    }
+
+    // 2. Search only for devices of the snapshot that are not connected anymore
+    std::unordered_set<std::string> macsToFind;
     {
         std::lock_guard<std::mutex> lk(g_ble.m);
-        g_ble.connected.clear();
+        for (auto const& [role, mac] : snapshot) {
+            if (!g_ble.connected.count(mac)) macsToFind.insert(mac);
+        }
     }
 
-    // 2. Prepare structure (unordered_set)
-    std::unordered_set<std::string> macsToFind;
-    for (auto const& [role, mac] : lastSessionDevices) {
-        macsToFind.insert(mac); // Pulls the MACs from the map for ble_run... function
+    if (macsToFind.empty()) {
+        if (!background) {
+            std::cout << "[SYSTEM] Reconnect finished. All devices are connected." << std::endl;
+            send_brightness_to_all(g_settings.defaultBrightness);
+        }
+        return;
     }
-    
-    // A short pause (0.5s) for the Bluetooth stack
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    std::cout << "[RECONNECT] Starting targeted search for reconnect..." << std::endl;
+
+    if (!background) {
+        std::cout << "[RECONNECT] Starting targeted search for " << macsToFind.size() << " lost device(s)..." << std::endl;
+    }
     int result = ble_run_session_scan_until_all_addresses(
         macsToFind, 
         g_settings.characteristicUUID, // UUID from global config
         on_packet,                      // Callback handler
-        true                            // Is Fast Reconnect
+        true,                           // Is Fast Reconnect
+        background                      // Single silent scan
     );
 
+    if (result == 42 && !background) {
+        std::cout << "[WARNING] Lost device(s) not found:";
+        for (auto const& [role, mac] : snapshot) {
+            if (macsToFind.count(mac)) std::cout << " " << role << " (" << mac << ")";
+        }
+        std::cout << "\n          Retrying in the background every " << (BACKGROUND_RECONNECT_INTERVAL_MS / 1000)
+                  << " s (or press 'R')." << std::endl;
+    }
 }
 
 // Helper function: Send backlight brightness level to all connected devices
@@ -2584,6 +2764,7 @@ int main(int argc, char* argv[]) {
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "VELOCITY BODY Z", "Feet per second", SIMCONNECT_DATATYPE_FLOAT64);
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "VERTICAL SPEED", "Feet per minute", SIMCONNECT_DATATYPE_FLOAT64);
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "SIMULATION RATE", "Number", SIMCONNECT_DATATYPE_INT32);
+                    SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_ORBIT_DATA, "GPS OBS ACTIVE", "Bool", SIMCONNECT_DATATYPE_INT32);
                     
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_DOLPHIN_DATA, "ATC IFR FLIGHTPLAN", "Bool", SIMCONNECT_DATATYPE_INT32);
                     SimConnect_AddToDataDefinition(g_hSimConnectNative, DEFINITION_DOLPHIN_DATA, "AUTOPILOT ALTITUDE LOCK", "Bool", SIMCONNECT_DATATYPE_INT32);
@@ -2758,6 +2939,8 @@ int main(int argc, char* argv[]) {
     std::thread lightControlThread([&]() {
         bool s_was_pressed = false;
         bool m_was_pressed = false;
+        bool hotkeys_armed = false;
+        unsigned long long observed_pause_generation = 0;
 
         DWORD myPid = GetCurrentProcessId();
         HWND hConsole = GetConsoleWindow();
@@ -2767,66 +2950,96 @@ int main(int argc, char* argv[]) {
             DWORD foregroundProcessId = 0;
             GetWindowThreadProcessId(hForeground, &foregroundProcessId);
 
-            // Focus check
-            if ((foregroundProcessId == myPid || hForeground == hConsole || (hConsole && hForeground == GetParent(hConsole))) && !g_interactive_prompt_active) {
-                
-                // 1. ROLE SWITCH (Key 'S')
-                bool s_is_down = (GetAsyncKeyState('S') & 0x8000) != 0;
-                if (s_is_down && !s_was_pressed) {
-                    perform_role_switch(true);
-                }
-                s_was_pressed = s_is_down;
+            std::unique_lock<std::mutex> hotkeyLock(g_hotkey_mutex);
+            if (observed_pause_generation != g_hotkey_pause_generation) {
+                observed_pause_generation = g_hotkey_pause_generation;
+                hotkeys_armed = false;
+            }
 
-                // 2. RELOAD COMMAND MAP (Key 'M')
-                bool m_is_down = (GetAsyncKeyState('M') & 0x8000) != 0;
-                if (m_is_down && !m_was_pressed) {
-                    {
-                        std::lock_guard<std::mutex> lock(g_consoleMutex);
-                        if (g_hSimConnectNative) {
-                            std::cout << "\n[SYSTEM] Re-querying current aircraft and reloading command map..." << std::endl;
-                            SimConnect_RequestDataOnSimObject(g_hSimConnectNative, REQUEST_AIRCRAFT_TITLE, DEFINITION_AIRCRAFT_TITLE, SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD_ONCE);
-                        } else {
-                            // Find user friendly name for the current file
-                            std::string map_friendly_name = COMMANDS_FILENAME;
-                            for (const auto& [id, file] : g_settings.map_definitions) {
-                                if (file == COMMANDS_FILENAME) {
-                                    auto name_it = g_settings.map_names.find(id);
-                                    if (name_it != g_settings.map_names.end()) {
-                                        map_friendly_name = name_it->second;
-                                    }
-                                    break;
+            bool focused = foregroundProcessId == myPid || hForeground == hConsole ||
+                           (hConsole && hForeground == GetParent(hConsole));
+            if (!g_hotkeys_ready || g_interactive_prompt_active || !focused) {
+                hotkeys_armed = false;
+                s_was_pressed = false;
+                m_was_pressed = false;
+                hotkeyLock.unlock();
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                continue;
+            }
+
+            auto key_is_down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+            bool s_is_down = key_is_down('S');
+            bool m_is_down = key_is_down('M');
+            bool off_is_down = key_is_down(VK_OEM_5) || key_is_down('0');
+            bool one_is_down = key_is_down('1');
+            bool two_is_down = key_is_down('2');
+            bool three_is_down = key_is_down('3');
+            bool four_is_down = key_is_down('4');
+
+            // A key held during setup or a prompt must be released before it can fire.
+            if (!hotkeys_armed) {
+                hotkeys_armed = !(s_is_down || m_is_down || off_is_down || one_is_down ||
+                                  two_is_down || three_is_down || four_is_down);
+                s_was_pressed = false;
+                m_was_pressed = false;
+                hotkeyLock.unlock();
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                continue;
+            }
+            // 1. ROLE SWITCH (Key 'S')
+            if (s_is_down && !s_was_pressed) {
+                perform_role_switch(true);
+            }
+            s_was_pressed = s_is_down;
+
+            // 2. RELOAD COMMAND MAP (Key 'M')
+            if (m_is_down && !m_was_pressed) {
+                {
+                    std::lock_guard<std::mutex> lock(g_consoleMutex);
+                    if (g_hSimConnectNative) {
+                        std::cout << "\n[SYSTEM] Re-querying current aircraft and reloading command map..." << std::endl;
+                        SimConnect_RequestDataOnSimObject(g_hSimConnectNative, REQUEST_AIRCRAFT_TITLE, DEFINITION_AIRCRAFT_TITLE, SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD_ONCE);
+                    } else {
+                        // Find user friendly name for the current file
+                        std::string map_friendly_name = COMMANDS_FILENAME;
+                        for (const auto& [id, file] : g_settings.map_definitions) {
+                            if (file == COMMANDS_FILENAME) {
+                                auto name_it = g_settings.map_names.find(id);
+                                if (name_it != g_settings.map_names.end()) {
+                                    map_friendly_name = name_it->second;
                                 }
+                                break;
                             }
+                        }
 
-                            if (load_command_map(COMMANDS_FILENAME)) {
-                                std::cout << "[SYSTEM] Command map (" << map_friendly_name << ") reloaded successfully." << std::endl;
-                            } else {
-                                std::cout << "[SYSTEM] Error reloading command map (" << map_friendly_name << ")." << std::endl;
-                            }
+                        if (load_command_map(COMMANDS_FILENAME)) {
+                            std::cout << "[SYSTEM] Command map (" << map_friendly_name << ") reloaded successfully." << std::endl;
+                        } else {
+                            std::cout << "[SYSTEM] Error reloading command map (" << map_friendly_name << ")." << std::endl;
                         }
                     }
                 }
-                m_was_pressed = m_is_down;
+            }
+            m_was_pressed = m_is_down;
 
-                // 3. BRIGHTNESS (0-4)
-                uint8_t targetVal = 0xFF; 
-                if ((GetAsyncKeyState(VK_OEM_5) & 0x8000) || (GetAsyncKeyState('0') & 0x8000)) targetVal = 0x40;
-                else if (GetAsyncKeyState('1') & 0x8000) targetVal = 0x30;
-                else if (GetAsyncKeyState('2') & 0x8000) targetVal = 0x20;
-                else if (GetAsyncKeyState('3') & 0x8000) targetVal = 0x10;
-                else if (GetAsyncKeyState('4') & 0x8000) targetVal = 0x00;
+            // 3. BRIGHTNESS (0-4)
+            uint8_t targetVal = 0xFF;
+            if (off_is_down) targetVal = 0x40;
+            else if (one_is_down) targetVal = 0x30;
+            else if (two_is_down) targetVal = 0x20;
+            else if (three_is_down) targetVal = 0x10;
+            else if (four_is_down) targetVal = 0x00;
 
-                if (targetVal != 0xFF) {
-                    send_brightness_to_all(targetVal);
-                    {
-                        std::lock_guard<std::mutex> lock(g_consoleMutex);
-                        std::cout << "[LIGHT] Brightness set to 0x" << std::hex << (int)targetVal << std::dec << "." << std::endl;
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            if (targetVal != 0xFF) {
+                send_brightness_to_all(targetVal);
+                {
+                    std::lock_guard<std::mutex> lock(g_consoleMutex);
+                    std::cout << "[LIGHT] Brightness set to 0x" << std::hex << (int)targetVal << std::dec << "." << std::endl;
                 }
-            } else {
-                s_was_pressed = false;
-                m_was_pressed = false;
+            }
+            hotkeyLock.unlock();
+            if (targetVal != 0xFF) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
